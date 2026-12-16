@@ -1,253 +1,179 @@
 # FORENSIQ
 
-> Document forgery detection that ensembles three independent signals into one
-> explainable verdict, with a heatmap showing where the evidence is.
+Document forgery localization platform that combines five independent forensic signals into a single explainable verdict with spatial heatmaps and a 10-strip regional confidence timeline.
 
-**Built for ThinkRoot × Vortex'26, NIT Trichy.**
-
-![Python](https://img.shields.io/badge/python-3.11-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)
-![React](https://img.shields.io/badge/React-18-61DAFB)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.6-EE4C2C)
+**Built for ThinkRoot x Vortex'26, NIT Trichy.**
 
 ![FORENSIQ analysis](docs/screenshots/analysis.png)
 
-## The problem
+## Problem and Engineering Rationale
 
-A forged document is not a document that looks wrong. It is a document that looks
-right — because the whole point of forging one is to pass a human glance. The
-alterations that matter are small and local: a changed digit in an amount, a
-substituted name, a pasted signature, a date moved by a year. Everything around
-them is genuine, which is exactly what makes them hard.
+Document tampering in financial and administrative records is local rather than global: an altered digit in an amount, a substituted name, a spliced signature, or a shifted date surrounded by genuine content. Relying on any single forensic detector exposes a predictable blind spot:
 
-Any single detector has a blind spot that a forger can walk through. Error-level
-analysis finds regions recompressed at a different quality than their surroundings,
-which is powerful on a re-saved JPEG and useless on a document that was flattened
-once at the end. Metadata forensics catches the editor that touched the file, and
-catches nothing at all when the metadata is stripped. A learned classifier picks up
-texture artefacts the other two miss, and cannot tell you why it fired. Font
-analysis spots a substituted glyph run, and says nothing about an erased one.
+| Forensic Signal | Module | Target Tampering Artifact | Intrinsic Blind Spot |
+|---|---|---|---|
+| Error-Level Analysis (ELA) | `backend/model/ela.py` | Local regions re-encoded at a different JPEG compression quality (`q=95`, `10x` residual amplification) | Single-pass flattened PDFs or lossless renders |
+| CNN + GradCAM | `backend/model/inference.py`, `gradcam.py` | Learned spatial texture and splice boundaries via EfficientNet-B0 | Opaque without GradCAM spatial attribution; requires fine-tuned weights |
+| Font Consistency | `backend/model/font_analysis.py` | Substituted or re-typeset glyph runs via OpenCV MSER blob detection + KMeans clustering (`z > 2.0` area outliers) | Forgeries matching exact source typeface metrics or pure erasures |
+| Metadata Forensics | `backend/model/metadata_check.py` | Editing software traces and timestamp anomalies in EXIF, XMP, and PDF dictionaries | Stripped or sanitized metadata headers |
+| Multilingual OCR & Script Forensics | `backend/model/ocr_pipeline.py`, `utils/gemini_ocr.py` | Text-layer and script inconsistencies across 6 scripts (Tamil, Hindi, Telugu, Kannada, Malayalam, English) | Non-textual image splices |
 
-Worse, the failure modes are not independent of the adversary. Anyone who knows
-which single signal you check can defeat that signal specifically. So the design
-question is not "which detector is best" but "how do you combine detectors whose
-weaknesses do not overlap, and then show a human enough that they can disagree with
-you".
+FORENSIQ executes all five detectors per page and merges the four quantitative forgery scores through a **trained-aware weighted ensemble** (`select_weights()` in `backend/utils/report.py`). Because no fine-tuned CNN checkpoint is committed to this repository, the out-of-the-box EfficientNet-B0 backbone is ImageNet-pretrained only; `select_weights(cnn_trained)` automatically shifts weight away from the untuned classifier onto the deterministic forensic signals rather than emitting uncalibrated neural confidence:
 
-That last part matters most. A verdict a reviewer cannot audit is a verdict a bank
-cannot act on.
-
-## Approach
-
-FORENSIQ runs five analyses over every page and ensembles them into one score.
-
-| Signal | What it catches | Where it is blind |
+| Signal Key | Weight (`cnn_trained = True`) | Weight (`cnn_trained = False`, default clone) |
 |---|---|---|
-| Error-level analysis | Regions recompressed at a different JPEG quality than their surroundings | Single-pass flattened documents |
-| CNN (EfficientNet-B0) | Learned texture and splice artefacts | Cannot explain itself without GradCAM |
-| Font consistency | Substituted or re-typeset glyph runs, via MSER regions clustered with KMeans | Cleanly matched fonts |
-| Metadata | Editing tool traces in EXIF / XMP / PDF structure | Stripped or rewritten metadata |
-| OCR + script detection | Text-layer inconsistency across six Indic scripts | Non-text alterations |
+| `ela` | `0.35` | `0.55` |
+| `cnn` | `0.40` | `0.00` |
+| `font` | `0.15` | `0.25` |
+| `metadata` | `0.10` | `0.20` |
 
-**The ensemble is weighted by whether the CNN has actually been trained.** This is
-the design decision worth pointing at. A fine-tuned checkpoint is not committed to
-this repository, so out of the box the CNN is ImageNet-pretrained and untuned —
-useful as a texture prior, not as a forgery classifier. `select_weights()` in
-[`backend/utils/report.py`](backend/utils/report.py) detects this and switches to a
-weight vector that leans on ELA, font and metadata instead. The system degrades to
-the signals it can actually trust rather than reporting a confident number built on
-an untrained model.
+Verdict thresholds (`VERDICT_THRESHOLDS` in `backend/utils/report.py`): `< 0.40` -> `GENUINE`, `0.40 to < 0.70` -> `SUSPICIOUS`, `>= 0.70` -> `FORGED`. Every verdict ships with pixel-level ELA and GradCAM overlays plus a 10-strip vertical confidence profile so a human reviewer can inspect the exact region driving the score.
 
-**Explainability is a first-class output, not a debug view.** Every verdict ships
-with a GradCAM heatmap over the original page and a ten-strip confidence timeline,
-so a reviewer sees *which region* drove the score and can overrule it.
+## System Architecture
 
-## Features
+```mermaid
+flowchart LR
+    subgraph Client["React 18 + Vite 5 (:5173)"]
+        UI["Upload / Batch Queue"] --> Viewer["Heatmap Wipe Viewer & 10-Strip Timeline"]
+        Viewer --> Stress["Adversarial Stress UI & jsPDF Report Export"]
+    end
 
-| Capability | How it works |
-|---|---|
-| Five-signal ensemble | ELA, CNN, font, metadata and OCR combined with trained-aware weights |
-| Explainable verdict | GENUINE / SUSPICIOUS / FORGED with a per-signal breakdown, never a bare score |
-| GradCAM heatmap | Overlay on the original page render, with an original-vs-heatmap wipe control |
-| Confidence timeline | Ten horizontal strips per page, each with its own flagged-region count |
-| Multi-page PDF | Per-page analysis with page navigation; verdict aggregated across pages |
-| Regional OCR | Six scripts — Tamil, Hindi, Telugu, Kannada, Malayalam, English |
-| Adversarial stress | Apply brightness, JPEG recompression or copy-move and re-run, to probe robustness |
-| PDF export | Client-side report generation with the heatmaps embedded |
-| Batch mode | Queue several documents through the same pipeline |
+    subgraph API["Async FastAPI Service (:8000)"]
+        Ingest["POST /analyze & POST /adversarial/apply"]
+        Static["GET /static/heatmaps & /static/originals"]
+    end
 
-## Screenshots
+    subgraph Signals["5 Independent Forensic Signals"]
+        S1["1. ELA (q=95 JPEG residual, 10 strips)"]
+        S2["2. EfficientNet-B0 + GradCAM"]
+        S3["3. MSER + KMeans Font Forensics"]
+        S4["4. EXIF / XMP / PDF Metadata Check"]
+        S5["5. 6-Script OCR (Gemini 2.5 Vision -> EasyOCR fallback)"]
+    end
 
-### Landing
+    subgraph Fusion["Ensemble & Explainability (report.py)"]
+        W["select_weights(cnn_trained) Weighted Fusion"]
+        V["GENUINE / SUSPICIOUS / FORGED + Top-Signal Reason"]
+    end
 
+    UI -- "Multipart FormData" --> Ingest
+    Ingest --> S1 & S2 & S3 & S4 & S5
+    S1 & S2 & S3 & S4 --> W
+    S5 --> V
+    W --> V
+    S1 & S2 -. "PNG artifacts" .-> Static
+    V -- "JSON verdict + regional_scores" --> Viewer
+    Static -- "Overlay renders" --> Viewer
+```
+
+Full HTTP endpoint contracts are documented in [`docs/API.md`](docs/API.md). Keyboard shortcuts and operational notes are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+
+## Capabilities
+
+- **Multi-page PDF and batch processing:** Renders each PDF page independently, computes per-page heatmaps and strip timelines, and aggregates page verdicts across queued documents.
+- **Spatial explainability:** Original-vs-heatmap wipe slider (`ComparativeSlider.jsx`), bounding-box localization for font anomalies, and a 10-strip Recharts confidence timeline (`ConfidenceTimeline.jsx`).
+- **Adversarial robustness probing (`POST /adversarial/apply`):** Applies controlled brightness shifts, JPEG recompression, or copy-move perturbations to an uploaded document and re-runs the full pipeline to compare pre- and post-perturbation scores.
+- **Offline-capable OCR fallback:** Uses Gemini 2.5 Vision when `GEMINI_API_KEY` is present for Indic-script extraction and narrative enrichment, degrading cleanly to local EasyOCR when unset.
+- **Client-side audit PDF export:** Generates downloadable forensic reports with embedded heatmaps via `jsPDF` and `html2canvas` (`frontend/src/utils/exportPdf.js`).
+
+## Visual Walkthrough
+
+### Staged analysis workflow
 ![FORENSIQ landing](docs/screenshots/hero.png)
 
-The five stages are gated in order — stress testing and regional analysis unlock
-only once a document has an actual verdict.
-
-### Analysis in progress
-
+### Live per-signal execution log
 ![Upload](docs/screenshots/upload.png)
 
-The pipeline log is the interface. Each stage reports as it completes rather than
-hiding behind a spinner, so a stalled signal is visible.
-
-### A real verdict
-
+### End-to-end verdict on committed `multi_test.pdf` (`GENUINE @ 0.3%`)
 ![Analysis result](docs/screenshots/analysis.png)
 
-`multi_test.pdf`, the repository's own committed test document, run end to end. The
-pipeline log records every stage and the ensemble returns **GENUINE @ 0.3%**. The
-GradCAM heatmap is wiped over the original render, and the confidence timeline on
-the right shows which of the ten strips contributed flagged regions — here strips
-03, 04 and 05, on a page the ensemble still judges genuine.
+## Tech Stack
 
-## Architecture
-
-```
-┌─────────────────────────────────────────────┐
-│  Vite + React 18            localhost:5173  │
-│  Landing → Analyze → Verdict                │
-│  Regional · Adversarial · PDF export        │
-└──────────────────┬──────────────────────────┘
-                   │  fetch() / FormData
-                   ▼
-┌─────────────────────────────────────────────────────────┐
-│  FastAPI  :8000                                         │
-│                                                         │
-│  POST /analyze                                          │
-│    ├─ ELA       q=95 JPEG residual, 10-strip            │
-│    ├─ CNN       EfficientNet-B0 + GradCAM               │
-│    ├─ Font      MSER regions + KMeans                   │
-│    ├─ Metadata  EXIF / XMP / PDF structure              │
-│    └─ OCR       Gemini 2.5 Vision → EasyOCR fallback    │
-│         └─ weighted ensemble → GENUINE/SUSPICIOUS/FORGED│
-│                                                         │
-│  GET /static/heatmaps/   ELA + GradCAM PNGs             │
-│  GET /static/originals/  page renders                   │
-└─────────────────────────────────────────────────────────┘
-```
-
-The signals are independent modules under `backend/model/` and `backend/utils/`,
-each returning a score and its own artefacts. The ensemble is the only place they
-meet, which is what makes the trained-aware reweighting a three-line change rather
-than a refactor.
-
-Full endpoint documentation is in [`docs/API.md`](docs/API.md). Keyboard shortcuts
-and troubleshooting are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
-
-## Tech stack
-
-| Layer | Technology | Why |
+| Layer | Technology | Role |
 |---|---|---|
-| Frontend | React 18, Vite 5 | The analysis view is stateful and chart-heavy; Vite keeps the rebuild loop fast |
-| Charts | Recharts | Confidence timeline |
-| PDF export | jsPDF, html2canvas | Report generation client-side, so documents never need re-uploading |
-| API | FastAPI | Multipart upload plus long-running analysis on one typed surface |
-| Vision | PyTorch, torchvision | EfficientNet-B0 and GradCAM |
-| Imaging | Pillow, OpenCV | ELA residual and MSER region detection |
-| OCR | Gemini 2.5 Vision, EasyOCR | Gemini for Indic script accuracy, EasyOCR as an offline fallback |
+| Frontend | React 18, Vite 5, Recharts | Stateful forensic workspace, wipe comparator, 10-strip confidence timeline |
+| Client PDF Export | `jsPDF`, `html2canvas` | Browser-side report generation with embedded heatmaps |
+| Backend API | FastAPI 0.115, Uvicorn, Pydantic | Async multipart ingestion, static heatmap serving, adversarial perturbation endpoints |
+| Vision & Deep Learning | PyTorch 2.6, `torchvision` | EfficientNet-B0 inference and GradCAM activation mapping |
+| Classical Image & Font Forensics | Pillow, OpenCV (`cv2`), `scikit-learn`, NumPy | JPEG `q=95` ELA residual strips, `MSER` text-blob extraction, `KMeans` glyph clustering |
+| OCR | Gemini 2.5 Vision, EasyOCR | 6-script regional OCR with automatic local fallback |
 
-## Getting started
+## Setup and Local Execution
 
 ### Prerequisites
-
-- Python 3.11
-- Node.js 18 or later
-- No `.env` is required; the OCR enrichment endpoints need a Gemini key to return
-  narrative text, and everything else runs without one.
+- Python 3.11+
+- Node.js 18+
+- Optional: `GEMINI_API_KEY` in `backend/.env` (only needed for Gemini Vision OCR and narrative text; core forensic analysis and EasyOCR run offline without an API key).
 
 ### Installation
 
 ```bash
-git clone https://github.com/varadharajanv0310/FORENSIQ.git
+git clone https://github.com/Yeetl3r/FORENSIQ.git
 cd FORENSIQ
 
-python -m venv backend/.venv
-backend/.venv/Scripts/python -m pip install -r backend/requirements.txt   # Windows
-# backend/.venv/bin/pip install -r backend/requirements.txt               # macOS / Linux
+python3 -m venv backend/.venv
+backend/.venv/bin/pip install -r backend/requirements.txt      # macOS / Linux
+# backend\.venv\Scripts\python -m pip install -r backend\requirements.txt  # Windows
 
 cd frontend && npm install && cd ..
 ```
 
-The backend pulls PyTorch, torchvision and EasyOCR, so expect a multi-gigabyte
-download on first install.
+### Run Backend and Frontend
 
-### Configuration
-
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `GEMINI_API_KEY` | No | — | Gemini 2.5 Vision OCR and the verdict narrative used in PDF export. Without it, OCR falls back to EasyOCR and the narrative endpoints return empty. |
-
-### Running
-
-Two terminals:
-
+Terminal 1 (FastAPI on port `8000`):
 ```bash
-cd backend && .venv/Scripts/python -m uvicorn main:app --port 8000
+cd backend
+.venv/bin/python -m uvicorn main:app --port 8000
 ```
 
+Terminal 2 (Vite dev server on port `5173`):
 ```bash
-cd frontend && npm run dev        # http://localhost:5173
+cd frontend
+npm run dev
 ```
 
-The frontend expects the API on `http://localhost:8000` — this is hardcoded in
-`frontend/src/services/api.js`, so the backend port is not freely configurable.
-
-Check the backend is live and whether a fine-tuned CNN is present:
-
+Verify service health and CNN checkpoint detection:
 ```bash
 curl http://localhost:8000/health
 # {"ok":true,"cnn_trained":false}
 ```
 
-`cnn_trained: false` is the expected state on a fresh clone — see Approach for what
-the ensemble does about it. Training is documented in `backend/model/train.py`.
-
-## Project structure
+## Project Layout
 
 ```
 FORENSIQ/
-├── backend/main.py         # FastAPI surface — /analyze, /ocr, /enrich, /adversarial
-├── backend/model/          # inference.py (EfficientNet), gradcam.py, ela.py, font_analysis.py
-├── backend/utils/          # report.py — the weighted ensemble and trained-aware weights
-├── backend/static/         # generated ELA + GradCAM heatmaps and page renders
-├── frontend/src/           # React app — analyze view, verdict view, adversarial stress
-└── docs/                   # API.md, OPERATIONS.md, screenshots
+├── backend/
+│   ├── main.py                  # FastAPI endpoints (/analyze, /adversarial/apply, /health)
+│   ├── model/
+│   │   ├── ela.py               # JPEG q=95 residual analysis and 10-strip spatial scoring
+│   │   ├── font_analysis.py     # OpenCV MSER text-region extraction + KMeans outlier detection
+│   │   ├── inference.py         # EfficientNet-B0 wrapper and checkpoint state check
+│   │   ├── gradcam.py           # GradCAM spatial attribution overlay generator
+│   │   ├── metadata_check.py    # EXIF / XMP / PDF dictionary inspection
+│   │   ├── ocr_pipeline.py      # 6-script OCR router with EasyOCR fallback
+│   │   └── train.py             # Fine-tuning entrypoint for labelled document corpora
+│   └── utils/
+│       ├── report.py            # Trained-aware weighted ensemble, thresholds, reason builder
+│       ├── gemini_ocr.py        # Optional Gemini 2.5 Vision OCR adapter
+│       └── gemini_enrich.py     # Optional narrative summary generator
+├── frontend/src/                # React 18 UI components, hooks, context, PDF exporter
+└── docs/                        # API.md, OPERATIONS.md, pipeline screenshots
 ```
 
 ## Limitations
 
-- **No fine-tuned CNN is committed.** On a fresh clone the classifier is
-  ImageNet-pretrained and untuned. The ensemble compensates by reweighting, but the
-  CNN signal is not doing forgery detection until someone runs `model/train.py`
-  against a labelled corpus.
-- **No committed benchmark.** An earlier version of this README quoted a detection
-  accuracy figure over a held-out set. No evaluation artefact, corpus or script in
-  this repository produces that number, so the claim has been removed rather than
-  restated. There is currently no reproducible accuracy measurement.
-- **Not validated against real forged documents.** Development used synthetic
-  alterations and the adversarial stress tools in this repository. Real forgeries
-  are produced by people optimising against detection, which synthetic edits do not
-  model.
-- **ELA is weak on flattened documents.** A document rendered once to PDF with no
-  re-save leaves little compression residual, which removes the strongest signal.
-- **Backend URL is hardcoded** in the frontend, so a non-default port needs a code
-  change.
-- **Not a legal instrument.** A verdict here is a triage aid for a human reviewer,
-  not evidence.
+- **No fine-tuned CNN checkpoint committed:** On a fresh clone `cnn_trained` is `false`; `select_weights()` zeroes the CNN weight and relies on ELA, font consistency, and metadata until `backend/model/train.py` is run on a labelled dataset.
+- **No committed accuracy benchmark:** No labelled holdout corpus or evaluation script is committed in this repository, so no detection-accuracy percentage is claimed here.
+- **Synthetic validation scope:** Development tested synthetic edits and the built-in brightness, JPEG-recompression, and copy-move perturbations rather than adversarially laundered print-scan forgeries.
+- **Single-pass flattened PDFs attenuate ELA:** Documents rasterized once without localized JPEG re-saving leave minimal compression-residual contrast.
+- **Hardcoded local API origin:** `frontend/src/services/api.js` targets `http://localhost:8000`.
 
-## Roadmap
+## Team and Module Ownership
 
-- Publish a labelled evaluation corpus and an evaluation script, so accuracy is
-  reproducible rather than asserted
-- Ship a fine-tuned EfficientNet checkpoint, or a documented command to obtain one
-- Per-signal confidence in the exported PDF, so a reviewer sees which detector fired
-- Make the API base URL configurable from the frontend environment
-- Extend adversarial stress with print–scan simulation, the most common real-world
-  laundering step
+Built at **ThinkRoot x Vortex'26 (NIT Trichy)** by **V Varadharajan** (Team Lead), **Abishek V.P.T**, and **L Prashanth**.
 
-## Team
+*(Note on Git history: hackathon commits were consolidated on a single workstation upstream under `V Varadharajan` and mirrored into this repository under `Abishek V.P.T`, so `git blame` does not reflect per-author file boundaries.)*
 
-Built at ThinkRoot × Vortex'26, NIT Trichy, by **V Varadharajan** (lead),
-**Abishek VPT** and **L Prashanth**.
+**Abishek V.P.T — Individual Module Ownership:**
+- **Error-Level Analysis Engine (`backend/model/ela.py`):** Implemented in-memory `q=95` JPEG re-encoding residual extraction (`AMPLIFY = 10.0`), 10-strip horizontal spatial partitioning (`NUM_STRIPS = 10`) powering the UI confidence timeline, inter-strip variance confidence calibration, and ELA heatmap generation.
+- **MSER + KMeans Font-Consistency Forensics (`backend/model/font_analysis.py`):** Built glyph-region detection via OpenCV `MSER_create` (area-bounded and capped at 500 regions to prevent dense-form stalls), per-region `[area, aspect_ratio, mean_intensity]` feature extraction, `KMeans` (`k <= 3`) majority-cluster estimation, and `z > 2.0` standard-deviation outlier localization for spliced or re-typeset text runs.
