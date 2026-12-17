@@ -59,8 +59,8 @@ def check_pdf(pdf_path: str) -> Dict:
         doc = fitz.open(pdf_path)
         meta = dict(doc.metadata or {})
         doc.close()
-    except Exception as exc:  # noqa: BLE001
-        return {"source": "pdf", "anomalies": [f"metadata read failed: {exc}"],
+    except Exception:  # noqa: BLE001
+        return {"source": "pdf", "anomalies": ["metadata read failed"],
                 "score": 0.5, "confidence": 0.3, "metadata": {}}
 
     creation = _parse_pdf_date(meta.get("creationDate"))

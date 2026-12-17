@@ -210,7 +210,7 @@ def main():
                 break
 
     print(f"[train] loading best checkpoint for final test evaluation …")
-    model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=device))
+    model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=device, weights_only=True))
     _, acc, p, r, f1 = evaluate(model, test_loader, criterion, device)
     print(f"[train] TEST RESULTS · accuracy {acc:.4f} · precision {p:.4f} · "
           f"recall {r:.4f} · F1 {f1:.4f}")

@@ -49,7 +49,7 @@ def load_model() -> nn.Module:
     model = _build_model()
     if os.path.isfile(CHECKPOINT_PATH):
         try:
-            state = torch.load(CHECKPOINT_PATH, map_location=_DEVICE)
+            state = torch.load(CHECKPOINT_PATH, map_location=_DEVICE, weights_only=True)
             if isinstance(state, dict) and "state_dict" in state:
                 state = state["state_dict"]
             model.load_state_dict(state, strict=False)

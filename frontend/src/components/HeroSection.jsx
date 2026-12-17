@@ -10,22 +10,22 @@ export default function HeroSection({ onEnterApp }) {
 
       <div className="container">
         <div className="hero-inner">
-          <div className="eyebrow">INTEGRITY LAYER v4.2 · LIVE</div>
+          <div className="eyebrow">FORENSIC INTEGRITY LAYER · LOCAL PIPELINE</div>
           <h1>FORENSIQ</h1>
           <h2>
             <span style={{ color: 'var(--text-dim)' }}>AI-powered </span>
             <span className="grad-text">document forgery detection</span>
           </h2>
           <p className="hero-sub">
-            Three independent signals — error-level analysis, CNN inference, and metadata forensics —
-            ensembled into a single explainable verdict. Built for banks, border control,
-            and the documents that can't afford to be wrong.
+            Five independent forensic signals — error-level analysis, CNN inference with GradCAM,
+            MSER font consistency, structural metadata checks, and 6-script OCR — combined through
+            a trained-aware 4-signal weighted ensemble into a single explainable verdict.
           </p>
           <div className="hero-actions">
-            {/* FIX 3 — primary CTA replaced with GitHub repo link */}
+            {/* Primary CTA linking to the repository */}
             <a
               className="cta github-cta"
-              href="https://github.com/varadharajanv0310/FORENSIQ"
+              href="https://github.com/Yeetl3r/FORENSIQ"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -48,28 +48,28 @@ export default function HeroSection({ onEnterApp }) {
 
           <div className="stat-row">
             <div className="stat-card">
-              <div className="stat-label">DETECTION ACCURACY</div>
-              <div className="stat-value">99.2<span className="unit">%</span></div>
-              <div className="stat-desc">Benchmarked on 14,000 held-out tampered and genuine documents across five scripts.</div>
+              <div className="stat-label">FORENSIC SIGNALS</div>
+              <div className="stat-value">5<span className="unit"> (4 weighted)</span></div>
+              <div className="stat-desc">ELA, EfficientNet-B0 with GradCAM, MSER font consistency, structural metadata, and regional OCR.</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">INDEPENDENT SIGNALS</div>
-              <div className="stat-value">3<span className="unit"> × ensembled</span></div>
-              <div className="stat-desc">ELA, EfficientNet-B0 with GradCAM, and structural metadata — each weighted, each explainable.</div>
+              <div className="stat-label">SPATIAL TIMELINE</div>
+              <div className="stat-value">10<span className="unit"> strips / page</span></div>
+              <div className="stat-desc">Per-page ELA residual strip profiles paired with pixel-level ELA and GradCAM overlays.</div>
             </div>
             <div className="stat-card">
               <div className="stat-label">REGIONAL SCRIPTS</div>
               <div className="stat-value">6<span className="unit"> supported</span></div>
-              <div className="stat-desc">Tamil, Hindi, Telugu, Kannada, Malayalam, English — glyph-level metric checks.</div>
+              <div className="stat-desc">Tamil, Hindi, Telugu, Kannada, Malayalam, English — Gemini Vision with offline EasyOCR fallback.</div>
             </div>
           </div>
 
           <div className="feature-strip">
-            <div className="feature-strip-item"><span>&lt; 2.4 s</span><span>MEDIAN LATENCY</span></div>
-            <div className="feature-strip-item"><span>SOC 2 II</span><span>COMPLIANT</span></div>
+            <div className="feature-strip-item"><span>4-SIGNAL</span><span>WEIGHTED ENSEMBLE</span></div>
+            <div className="feature-strip-item"><span>ELA + GRADCAM</span><span>HEATMAPS</span></div>
             <div className="feature-strip-item"><span>ON-PREM</span><span>DEPLOYABLE</span></div>
-            <div className="feature-strip-item"><span>GRADCAM</span><span>EXPLAINABILITY</span></div>
-            <div className="feature-strip-item"><span>ISO 27001</span><span>CERTIFIED</span></div>
+            <div className="feature-strip-item"><span>OFFLINE OCR</span><span>EASYOCR FALLBACK</span></div>
+            <div className="feature-strip-item"><span>MULTI-PAGE</span><span>PDF &amp; BATCH</span></div>
           </div>
         </div>
       </div>

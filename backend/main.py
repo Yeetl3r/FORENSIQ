@@ -27,10 +27,9 @@ import os
 import random
 import shutil
 import time
-import traceback
 import uuid
 from functools import partial
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 # Load .env file so GEMINI_API_KEY and other secrets are available via os.environ
 try:
@@ -76,6 +75,10 @@ TEMP_DIR = os.path.join(BASE_DIR, "temp")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 HEATMAP_DIR = os.path.join(STATIC_DIR, "heatmaps")
 ORIGINALS_DIR = os.path.join(STATIC_DIR, "originals")
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+MAX_STATIC_ARTIFACTS = 50
 
 for path in (TEMP_DIR, STATIC_DIR, HEATMAP_DIR, ORIGINALS_DIR):
     os.makedirs(path, exist_ok=True)
@@ -141,8 +144,9 @@ def enrich(req: EnrichRequest):
     try:
         text = enrich_verdict(req.result)
         return {"enrichment": text}
-    except Exception as exc:  # noqa: BLE001
-        return {"enrichment": f"Enrichment unavailable: {exc}"}
+    except Exception:  # noqa: BLE001
+        log.exception("verdict enrichment failed")
+        return {"enrichment": "Enrichment unavailable."}
 
 
 @app.post("/enrich/ocr")
@@ -155,22 +159,92 @@ def enrich_ocr_endpoint(req: EnrichRequest):
     try:
         text = enrich_ocr(req.result)
         return {"enrichment": text}
-    except Exception as exc:  # noqa: BLE001
-        return {"enrichment": f"OCR enrichment unavailable: {exc}"}
+    except Exception:  # noqa: BLE001
+        log.exception("OCR enrichment failed")
+        return {"enrichment": "OCR enrichment unavailable."}
+
+
+def _validate_upload(data: bytes, filename: str) -> str:
+    """Validate upload non-emptiness, size limit (25 MB), and file extension."""
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file upload.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds maximum upload size of 25 MB.",
+        )
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file format. Allowed extensions: .pdf, .png, .jpg, .jpeg, .webp, .tif, .tiff.",
+        )
+    return ext
+
+
+def _cleanup_files(paths: List[str]) -> None:
+    """Safely remove temporary files created during a request."""
+    seen = set()
+    for path in paths:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Failed to remove temporary file: %s", path, exc_info=True)
+
+
+def _prune_directory(directory: str, max_files: int = MAX_STATIC_ARTIFACTS) -> None:
+    """Keep only the most recent ``max_files`` regular files in ``directory``."""
+    if max_files < 0 or not os.path.isdir(directory):
+        return
+    entries = []
+    try:
+        for name in os.listdir(directory):
+            full_path = os.path.join(directory, name)
+            try:
+                if os.path.isfile(full_path):
+                    entries.append((os.path.getmtime(full_path), name, full_path))
+            except FileNotFoundError:
+                continue
+    except OSError:
+        log.warning("Failed to scan static directory for eviction: %s", directory, exc_info=True)
+        return
+
+    if len(entries) <= max_files:
+        return
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, stale_path in entries[max_files:]:
+        try:
+            os.remove(stale_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Failed to evict stale artifact: %s", stale_path, exc_info=True)
 
 
 @app.post("/analyze")
 async def analyze(file: UploadFile = File(...)) -> Dict:
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty file upload")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    filename = (file.filename or "").strip()
+    _validate_upload(data, filename)
 
-    filename = file.filename or f"upload_{uuid.uuid4().hex}.bin"
     # Run the CPU-bound pipeline in a thread-pool executor so the event
     # loop is free to serve other requests (e.g. health-checks) while
     # ELA / CNN / GradCAM / OCR are computing.
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, partial(_run_full_pipeline, data, filename))
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(None, partial(_run_full_pipeline, data, filename))
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("analyze pipeline failed")
+        raise HTTPException(status_code=500, detail="Document analysis failed.")
     return _to_python(result)
 
 
@@ -185,22 +259,30 @@ def ocr_only(req: OcrRequest):
     Used by the Regional Forensics tab's retry button so it doesn't have
     to re-run the full ELA+CNN+GradCAM ensemble."""
     log.info("ocr_only start · filename=%s base64_len=%d", req.filename, len(req.file_base64 or ""))
+    temp_files: List[str] = []
     try:
         payload = (req.file_base64 or "").strip()
         if payload.startswith("data:"):
             comma = payload.find(",")
             if comma >= 0:
                 payload = payload[comma + 1:]
+        if len(payload) > (MAX_UPLOAD_BYTES * 4 // 3) + 1024:
+            raise HTTPException(status_code=413, detail="File exceeds maximum upload size of 25 MB.")
         try:
             data = base64.b64decode(payload, validate=False)
-        except Exception as exc:  # noqa: BLE001
-            return JSONResponse(status_code=400, content={"detail": f"Invalid base64: {exc}"})
+        except Exception:  # noqa: BLE001
+            log.exception("ocr_only base64 decode failed")
+            return JSONResponse(status_code=400, content={"detail": "Invalid base64 payload."})
         if not data:
-            return JSONResponse(status_code=400, content={"detail": "Empty base64 payload"})
+            return JSONResponse(status_code=400, content={"detail": "Empty base64 payload."})
 
         filename = (req.filename or "").strip() or _sniff_filename(data)
+        _validate_upload(data, filename)
+
         input_path = _save_upload(data, filename)
-        image_path, _original_url, _page_info, _pages = _prepare_image(input_path, filename)
+        temp_files.append(input_path)
+        image_path, _original_url, _page_info, pages_assets = _prepare_image(input_path, filename)
+        temp_files.extend(asset["image_path"] for asset in pages_assets)
 
         ocr = None
         if gemini_ocr.is_available():
@@ -211,18 +293,21 @@ def ocr_only(req: OcrRequest):
         if ocr is None:
             ocr = run_ocr(image_path)
             ocr.setdefault("source", "easyocr")
-        return {"regional_language": ocr}
+        return _to_python({"regional_language": ocr})
     except HTTPException:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         log.exception("ocr_only crashed")
-        return JSONResponse(status_code=500, content={"detail": f"OCR failed: {exc}"})
+        return JSONResponse(status_code=500, content={"detail": "OCR processing failed."})
+    finally:
+        _cleanup_files(temp_files)
 
 
 @app.post("/adversarial/apply")
 def adversarial_apply(req: AdversarialRequest):
     log.info("adversarial_apply start · op=%s intensity=%.3f filename=%s base64_len=%d",
              req.operation, float(req.intensity), req.filename, len(req.file_base64 or ""))
+    temp_files: List[str] = []
     try:
         # Step 1: decode base64 (tolerate whitespace / data URI prefix)
         payload = (req.file_base64 or "").strip()
@@ -230,37 +315,43 @@ def adversarial_apply(req: AdversarialRequest):
             comma = payload.find(",")
             if comma >= 0:
                 payload = payload[comma + 1:]
+        if len(payload) > (MAX_UPLOAD_BYTES * 4 // 3) + 1024:
+            raise HTTPException(status_code=413, detail="File exceeds maximum upload size of 25 MB.")
         try:
             data = base64.b64decode(payload, validate=False)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("base64 decode failed")
-            return JSONResponse(status_code=400, content={"detail": f"Invalid base64: {exc}"})
+            return JSONResponse(status_code=400, content={"detail": "Invalid base64 payload."})
         if not data:
-            return JSONResponse(status_code=400, content={"detail": "Empty base64 payload"})
+            return JSONResponse(status_code=400, content={"detail": "Empty base64 payload."})
         log.info("adversarial_apply decoded %d bytes", len(data))
 
         # Step 2: derive a sane filename so _prepare_image routes PDFs/images correctly.
         filename = (req.filename or "").strip() or _sniff_filename(data)
+        _validate_upload(data, filename)
         log.info("adversarial_apply using filename=%s", filename)
 
         # Step 3: save + prepare (rasterize PDFs, validate images).
         input_path = _save_upload(data, filename)
+        temp_files.append(input_path)
         try:
-            image_path, _original_url, page_info, _pages = _prepare_image(input_path, filename)
+            image_path, _original_url, page_info, pages_assets = _prepare_image(input_path, filename)
+            temp_files.extend(asset["image_path"] for asset in pages_assets)
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("prepare_image failed")
-            return JSONResponse(status_code=400, content={"detail": f"Could not open document: {exc}"})
+            return JSONResponse(status_code=400, content={"detail": "Could not open uploaded document."})
 
         # Step 4: apply the perturbation BEFORE re-running the pipeline.
         try:
             modified_path = _apply_attack(image_path, req.operation, float(req.intensity))
+            temp_files.append(modified_path)
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("apply_attack failed for op=%s", req.operation)
-            return JSONResponse(status_code=500, content={"detail": f"Attack '{req.operation}' failed: {exc}"})
+            return JSONResponse(status_code=500, content={"detail": "Adversarial perturbation failed."})
         log.info("adversarial_apply attack produced %s", modified_path)
 
         modified_filename = f"adv_{os.path.basename(modified_path)}"
@@ -276,21 +367,24 @@ def adversarial_apply(req: AdversarialRequest):
                 filename=modified_filename,
                 raw_bytes=modified_bytes,
                 page_info={**page_info, "format": "PNG", "size_kb": round(len(modified_bytes) / 1024, 1)},
+                source_path=modified_path,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("pipeline failed after attack")
-            return JSONResponse(status_code=500, content={"detail": f"Re-analysis failed: {exc}"})
+            return JSONResponse(status_code=500, content={"detail": "Re-analysis failed."})
 
         result["modified_image_base64"] = modified_b64
         result["source_operation"] = req.operation
         result["source_intensity"] = float(req.intensity)
         log.info("adversarial_apply done · verdict=%s conf=%.3f", result.get("verdict"), result.get("confidence", 0.0))
-        return result
+        return _to_python(result)
     except HTTPException:
         raise
-    except Exception as exc:  # noqa: BLE001
-        log.error("adversarial_apply crashed: %s\n%s", exc, traceback.format_exc())
-        return JSONResponse(status_code=500, content={"detail": f"Server error: {exc}"})
+    except Exception:  # noqa: BLE001
+        log.exception("adversarial_apply crashed")
+        return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+    finally:
+        _cleanup_files(temp_files)
 
 
 def _sniff_filename(data: bytes) -> str:
@@ -301,27 +395,48 @@ def _sniff_filename(data: bytes) -> str:
         return f"attacked_{uuid.uuid4().hex}.png"
     if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
         return f"attacked_{uuid.uuid4().hex}.jpg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return f"attacked_{uuid.uuid4().hex}.webp"
     if len(data) >= 4 and data[:4] in (b"II*\x00", b"MM\x00*"):
         return f"attacked_{uuid.uuid4().hex}.tif"
     return f"attacked_{uuid.uuid4().hex}.png"
 
 
 def _run_full_pipeline(data: bytes, filename: str) -> Dict:
-    input_path = _save_upload(data, filename)
-    image_path, original_url, page_info, pages_assets = _prepare_image(input_path, filename)
-    return _pipeline_from_image(
-        image_path=image_path,
-        original_url=original_url,
-        filename=filename,
-        raw_bytes=data,
-        page_info=page_info,
-        pages_assets=pages_assets,
-    )
+    temp_files: List[str] = []
+    try:
+        input_path = _save_upload(data, filename)
+        temp_files.append(input_path)
+        image_path, original_url, page_info, pages_assets = _prepare_image(input_path, filename)
+        temp_files.extend(asset["image_path"] for asset in pages_assets)
+        return _pipeline_from_image(
+            image_path=image_path,
+            original_url=original_url,
+            filename=filename,
+            raw_bytes=data,
+            page_info=page_info,
+            pages_assets=pages_assets,
+            source_path=input_path,
+        )
+    finally:
+        _cleanup_files(temp_files)
+
+
+def resolve_metadata_path(image_path: str, source_path: Optional[str], is_pdf: bool) -> str:
+    """Return the exact uploaded file path for metadata inspection.
+
+    Never scans ``TEMP_DIR`` so concurrent or historical uploads from other
+    requests can never leak metadata across requests.
+    """
+    if is_pdf and source_path:
+        return source_path
+    return image_path
 
 
 def _pipeline_from_image(image_path: str, original_url: str, filename: str,
                          raw_bytes: bytes, page_info: Dict,
-                         pages_assets: Optional[list] = None) -> Dict:
+                         pages_assets: Optional[list] = None,
+                         source_path: Optional[str] = None) -> Dict:
     start = time.time()
     is_pdf = filename.lower().endswith(".pdf")
 
@@ -334,8 +449,8 @@ def _pipeline_from_image(image_path: str, original_url: str, filename: str,
     cnn = cnn_predict(image_path)
     grad = _raw_gradcam(image_path, HEATMAP_DIR)
     font = analyze_fonts(image_path)
-    metadata = check_metadata(image_path if not is_pdf else filename_to_original(filename, image_path),
-                              is_pdf=is_pdf)
+    metadata_path = resolve_metadata_path(image_path, source_path, is_pdf=is_pdf)
+    metadata = check_metadata(metadata_path, is_pdf=is_pdf)
     # OCR: try Gemini 2.5 Vision first (handles every script natively with
     # no per-script model download). Fall back to EasyOCR on any failure so
     # the regional panel stays populated even when the network is down.
@@ -408,6 +523,9 @@ def _pipeline_from_image(image_path: str, original_url: str, filename: str,
     elapsed_ms = int((time.time() - start) * 1000)
     sha256 = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
 
+    _prune_directory(HEATMAP_DIR)
+    _prune_directory(ORIGINALS_DIR)
+
     return {
         "filename": filename,
         "session_id": uuid.uuid4().hex[:8].upper(),
@@ -430,28 +548,15 @@ def _pipeline_from_image(image_path: str, original_url: str, filename: str,
 
 def _save_upload(data: bytes, filename: str) -> str:
     ext = os.path.splitext(filename)[1].lower() or ".bin"
+    os.makedirs(TEMP_DIR, exist_ok=True)
     path = os.path.join(TEMP_DIR, f"{uuid.uuid4().hex}{ext}")
     with open(path, "wb") as fh:
         fh.write(data)
     return path
 
 
-def filename_to_original(filename: str, current_path: str) -> str:
-    """Locate a saved PDF alongside the extracted PNG so metadata_check can
-    still inspect the PDF even when the pipeline is operating on the PNG."""
-    if filename.lower().endswith(".pdf"):
-        candidate = os.path.splitext(current_path)[0] + ".pdf"
-        if os.path.exists(candidate):
-            return candidate
-        # Fall back to any PDF in temp with the matching stem.
-        for p in os.listdir(TEMP_DIR):
-            if p.lower().endswith(".pdf"):
-                return os.path.join(TEMP_DIR, p)
-    return current_path
-
-
 def _prepare_image(input_path: str, filename: str):
-    """Rasterize the input (PDF → PNG per page) and publish originals.
+    """Rasterize the input (PDF -> PNG per page) and publish originals.
 
     Returns ``(image_path, original_url, page_info, pages_assets)`` where
     ``pages_assets`` is a list of ``{page_number, image_path, original_url}``
@@ -471,37 +576,46 @@ def _prepare_image(input_path: str, filename: str):
 
     if is_pdf:
         if fitz is None:
-            raise HTTPException(status_code=500, detail="PyMuPDF (fitz) is not installed — cannot render PDF.")
+            raise HTTPException(status_code=500, detail="PDF rendering is unavailable on this server.")
         try:
             doc = fitz.open(input_path)
-            page_info["total_pages"] = doc.page_count
-            stem = os.path.splitext(input_path)[0]
-            for idx in range(doc.page_count):
-                page = doc.load_page(idx)
-                pix = page.get_pixmap(dpi=220)
-                page_png = f"{stem}_p{idx + 1}.png"
-                pix.save(page_png)
-                page_original_url = _publish_original(page_png, f"{filename}#p{idx + 1}")
-                pages_assets.append({
-                    "page_number": idx + 1,
-                    "image_path": page_png,
-                    "original_url": page_original_url,
-                })
-            doc.close()
-            # Keep a side-car copy of the PDF so metadata checks can still read it.
-            pdf_copy = stem + ".pdf"
-            if pdf_copy != input_path:
-                shutil.copy(input_path, pdf_copy)
+            try:
+                if doc.page_count <= 0:
+                    raise HTTPException(status_code=400, detail="PDF contains no pages.")
+                page_info["total_pages"] = doc.page_count
+                stem = os.path.splitext(input_path)[0]
+                for idx in range(doc.page_count):
+                    page = doc.load_page(idx)
+                    pix = page.get_pixmap(dpi=220)
+                    page_png = f"{stem}_p{idx + 1}.png"
+                    pix.save(page_png)
+                    page_original_url = _publish_original(page_png, f"{filename}#p{idx + 1}")
+                    pages_assets.append({
+                        "page_number": idx + 1,
+                        "image_path": page_png,
+                        "original_url": page_original_url,
+                    })
+            finally:
+                doc.close()
+            if not pages_assets:
+                raise HTTPException(status_code=400, detail="PDF contains no renderable pages.")
             page_info["format"] = "PDF"
             image_path = pages_assets[0]["image_path"]
             original_url = pages_assets[0]["original_url"]
+        except HTTPException:
+            _cleanup_files([asset["image_path"] for asset in pages_assets])
+            raise
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=f"Failed to render PDF: {exc}") from exc
+            _cleanup_files([asset["image_path"] for asset in pages_assets])
+            log.exception("Failed to render PDF")
+            raise HTTPException(status_code=400, detail="Failed to render PDF document.") from exc
     else:
         try:
-            Image.open(input_path).verify()
+            with Image.open(input_path) as img:
+                img.verify()
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
+            log.exception("Invalid image upload")
+            raise HTTPException(status_code=400, detail="Invalid or corrupted image file.") from exc
         image_path = input_path
         original_url = _publish_original(image_path, filename)
         pages_assets.append({
@@ -514,13 +628,16 @@ def _prepare_image(input_path: str, filename: str):
 
 
 def _publish_original(image_path: str, filename: str) -> str:
+    os.makedirs(ORIGINALS_DIR, exist_ok=True)
     display_name = f"orig_{uuid.uuid4().hex[:12]}.png"
     out_path = os.path.join(ORIGINALS_DIR, display_name)
     try:
-        Image.open(image_path).convert("RGB").save(out_path, "PNG")
+        with Image.open(image_path) as img:
+            img.convert("RGB").save(out_path, "PNG")
     except Exception:  # noqa: BLE001
         # As last resort, byte-copy the file.
         shutil.copy(image_path, out_path)
+    _prune_directory(ORIGINALS_DIR)
     return f"/static/originals/{display_name}"
 
 
